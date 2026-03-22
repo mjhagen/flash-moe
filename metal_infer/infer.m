@@ -53,6 +53,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/time.h>
+#include <time.h>
 #include <math.h>
 #include <getopt.h>
 #include <pthread.h>
@@ -124,7 +125,13 @@
 #define THINK_START_TOKEN   248068  // <think>
 #define THINK_END_TOKEN     248069  // </think>
 
-#define MODEL_PATH_DEFAULT "/Users/danielwoods/.cache/huggingface/hub/models--mlx-community--Qwen3.5-397B-A17B-4bit/snapshots/39159bd8aa74f5c8446d2b2dc584f62bb51cb0d3"
+// Qwen3.5 chat_template.jinja appends this when add_generation_prompt=true and
+// enable_thinking=false, which keeps the visible answer out of <think> blocks.
+static const char *ASSISTANT_GEN_PROMPT = "<|im_start|>assistant\n<think>\n\n</think>\n\n";
+
+#define MODEL_PATH_DEFAULT "/Users/mjhagen/Tools/flash-moe/models/Qwen3.5-397B-A17B-4bit"
+#define MODEL_PATH_FALLBACK_REPO "models/Qwen3.5-397B-A17B-4bit"
+#define MODEL_PATH_FALLBACK_PARENT "../models/Qwen3.5-397B-A17B-4bit"
 
 // ============================================================================
 // Timing helper
@@ -573,10 +580,85 @@ static TensorInfo *get_tensor_info(WeightFile *wf, const char *name) {
 // ============================================================================
 
 typedef struct {
-    char **tokens;   // token_id -> UTF-8 string
+    char **tokens;   // token_id -> decoded UTF-8 string
     int *lengths;    // token_id -> byte length
     int num_tokens;
 } Vocabulary;
+
+static int g_bytelevel_rev_init = 0;
+static int16_t g_bytelevel_rev[512];
+
+static void init_bytelevel_rev_table(void) {
+    if (g_bytelevel_rev_init) return;
+    for (int i = 0; i < 512; i++) g_bytelevel_rev[i] = -1;
+
+    int n = 0;
+    for (int b = 0; b < 256; b++) {
+        uint32_t cp;
+        if ((b >= 0x21 && b <= 0x7E) || (b >= 0xA1 && b <= 0xAC) || (b >= 0xAE && b <= 0xFF))
+            cp = (uint32_t)b;
+        else
+            cp = 256 + n++;
+        if (cp < 512) g_bytelevel_rev[cp] = (int16_t)b;
+    }
+
+    g_bytelevel_rev_init = 1;
+}
+
+static int utf8_decode_one(const unsigned char *s, int len, uint32_t *cp_out) {
+    if (len <= 0) return 0;
+
+    uint8_t c0 = s[0];
+    if (c0 < 0x80) {
+        *cp_out = c0;
+        return 1;
+    }
+    if ((c0 & 0xE0) == 0xC0 && len >= 2) {
+        *cp_out = ((uint32_t)(c0 & 0x1F) << 6) | (uint32_t)(s[1] & 0x3F);
+        return 2;
+    }
+    if ((c0 & 0xF0) == 0xE0 && len >= 3) {
+        *cp_out = ((uint32_t)(c0 & 0x0F) << 12) |
+                  ((uint32_t)(s[1] & 0x3F) << 6) |
+                  (uint32_t)(s[2] & 0x3F);
+        return 3;
+    }
+    if ((c0 & 0xF8) == 0xF0 && len >= 4) {
+        *cp_out = ((uint32_t)(c0 & 0x07) << 18) |
+                  ((uint32_t)(s[1] & 0x3F) << 12) |
+                  ((uint32_t)(s[2] & 0x3F) << 6) |
+                  (uint32_t)(s[3] & 0x3F);
+        return 4;
+    }
+
+    *cp_out = c0;
+    return 1;
+}
+
+static int decode_vocab_token_inplace(char *buf, int len) {
+    init_bytelevel_rev_table();
+
+    unsigned char *src = (unsigned char *)buf;
+    unsigned char *dst = (unsigned char *)buf;
+    int pos = 0;
+
+    while (pos < len) {
+        uint32_t cp = 0;
+        int n = utf8_decode_one(src + pos, len - pos, &cp);
+        if (n <= 0) break;
+
+        if (cp < 512 && g_bytelevel_rev[cp] >= 0) {
+            *dst++ = (unsigned char)g_bytelevel_rev[cp];
+        } else {
+            memmove(dst, src + pos, n);
+            dst += n;
+        }
+        pos += n;
+    }
+
+    *dst = '\0';
+    return (int)(dst - (unsigned char *)buf);
+}
 
 static Vocabulary *load_vocab(const char *path) {
     FILE *f = fopen(path, "rb");
@@ -601,7 +683,7 @@ static Vocabulary *load_vocab(const char *path) {
             v->tokens[i] = malloc(byte_len + 1);
             fread(v->tokens[i], 1, byte_len, f);
             v->tokens[i][byte_len] = '\0';
-            v->lengths[i] = byte_len;
+            v->lengths[i] = decode_vocab_token_inplace(v->tokens[i], byte_len);
         }
     }
 
@@ -5635,6 +5717,41 @@ static void freq_print_analysis(int K) {
 // HTTP Serve Mode — OpenAI-compatible /v1/chat/completions (SSE streaming)
 // ============================================================================
 
+#define OPENAI_MODEL_ID "qwen3.5-397b-a17b"
+#define OPENAI_MODEL_CREATED 1774140000
+
+typedef struct {
+    float *k_snapshot;
+    float *v_snapshot;
+    int len;
+} KVSnapshot;
+
+typedef struct {
+    WeightFile *wf;
+    Vocabulary *vocab;
+    void **layer_states;
+    KVCache **kv_caches;
+    void **layer_mmaps;
+    int *layer_fds;
+    float *hidden;
+    float *logits;
+    uint16_t *final_norm_w;
+    int K;
+
+    KVSnapshot kv_snapshots[NUM_LAYERS];
+    float *la_conv_snapshots[NUM_LAYERS];
+    float *la_ssm_snapshots[NUM_LAYERS];
+    void *gpu_delta_snapshots[NUM_LINEAR_LAYERS];
+    void *gpu_conv_snapshots[NUM_LINEAR_LAYERS];
+    size_t kv_dim;
+    size_t conv_state_size;
+    size_t ssm_state_size;
+    int sys_prompt_len;
+
+    char active_session_id[64];
+    int session_pos;
+} ServeContext;
+
 // Read exactly n bytes from fd, returns 0 on success, -1 on error/EOF
 static int read_exact(int fd, char *buf, int n) {
     int got = 0;
@@ -5731,6 +5848,120 @@ static int extract_max_tokens(const char *buf, int default_val) {
     return atoi(p + 1);
 }
 
+static int extract_json_bool_field(const char *buf, const char *field, int default_val) {
+    char needle[64];
+    snprintf(needle, sizeof(needle), "\"%s\"", field);
+    const char *p = strstr(buf, needle);
+    if (!p) return default_val;
+    p = strchr(p, ':');
+    if (!p) return default_val;
+    p++;
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+    if (strncmp(p, "true", 4) == 0) return 1;
+    if (strncmp(p, "false", 5) == 0) return 0;
+    return default_val;
+}
+
+static int extract_json_string_copy(const char *buf, const char *field, char *out, int out_size) {
+    char needle[64];
+    snprintf(needle, sizeof(needle), "\"%s\"", field);
+    const char *p = strstr(buf, needle);
+    if (!p) return 0;
+    p += strlen(needle);
+    while (*p == ' ' || *p == '\t' || *p == ':' || *p == '\n' || *p == '\r') p++;
+    if (*p != '"') return 0;
+    p++;
+
+    int i = 0;
+    while (*p && i < out_size - 1) {
+        if (*p == '"') break;
+        if (*p == '\\' && *(p + 1)) {
+            p++;
+            switch (*p) {
+                case 'n': out[i++] = '\n'; p++; break;
+                case 't': out[i++] = '\t'; p++; break;
+                case 'r': out[i++] = '\r'; p++; break;
+                case '"': out[i++] = '"'; p++; break;
+                case '\\': out[i++] = '\\'; p++; break;
+                default: out[i++] = *p++; break;
+            }
+        } else {
+            out[i++] = *p++;
+        }
+    }
+    out[i] = '\0';
+    return i > 0;
+}
+
+static char *extract_prompt_text(char *buf) {
+    char *p = strstr(buf, "\"prompt\"");
+    if (!p) return NULL;
+    p += 8;
+    while (*p == ' ' || *p == '\t' || *p == ':' || *p == '\n' || *p == '\r') p++;
+    if (*p != '"') return NULL;
+    p++;
+
+    char *start = p;
+    while (*p && !(*p == '"' && *(p - 1) != '\\')) p++;
+    if (!*p) return NULL;
+    *p = '\0';
+
+    char *r = start, *w = start;
+    while (*r) {
+        if (*r == '\\' && *(r + 1)) {
+            r++;
+            switch (*r) {
+                case 'n': *w++ = '\n'; r++; break;
+                case 't': *w++ = '\t'; r++; break;
+                case 'r': *w++ = '\r'; r++; break;
+                case '"': *w++ = '"'; r++; break;
+                case '\\': *w++ = '\\'; r++; break;
+                default: *w++ = *r++; break;
+            }
+        } else {
+            *w++ = *r++;
+        }
+    }
+    *w = '\0';
+    return start;
+}
+
+static void json_escape_text(const char *src, char *dst, size_t dst_size) {
+    char *w = dst;
+    for (const char *r = src; *r && w < dst + dst_size - 8; r++) {
+        switch (*r) {
+            case '"':  *w++ = '\\'; *w++ = '"';  break;
+            case '\\': *w++ = '\\'; *w++ = '\\'; break;
+            case '\n': *w++ = '\\'; *w++ = 'n';  break;
+            case '\r': *w++ = '\\'; *w++ = 'r';  break;
+            case '\t': *w++ = '\\'; *w++ = 't';  break;
+            default:   *w++ = *r; break;
+        }
+    }
+    *w = '\0';
+}
+
+static void http_write(int fd, const char *data, int len);
+static void http_write_str(int fd, const char *s);
+
+static void send_json_error(int fd, int status, const char *type, const char *message) {
+    char escaped[2048];
+    json_escape_text(message, escaped, sizeof(escaped));
+    char resp[4096];
+    const char *reason = (status == 400) ? "Bad Request" :
+                         (status == 404) ? "Not Found" :
+                         (status == 500) ? "Internal Server Error" : "Error";
+    int n = snprintf(resp, sizeof(resp),
+        "HTTP/1.1 %d %s\r\n"
+        "Content-Type: application/json\r\n"
+        "Access-Control-Allow-Origin: *\r\n"
+        "Connection: close\r\n"
+        "\r\n"
+        "{\"error\":{\"message\":\"%s\",\"type\":\"%s\"}}\n",
+        status, reason, escaped, type ? type : "invalid_request_error");
+    http_write(fd, resp, n);
+}
+
 // Save a conversation turn to ~/.flash-moe/sessions/<session_id>.jsonl
 // Shared data store with the chat client.
 static void server_save_turn(const char *session_id, const char *role, const char *content) {
@@ -5800,37 +6031,37 @@ static void http_write_str(int fd, const char *s) {
 
 // Send an SSE chunk with a token delta
 // Returns 0 on success, -1 if client disconnected
-static int sse_send_delta(int fd, const char *request_id, const char *token_text) {
+static int sse_send_delta(int fd, const char *request_id, long created, const char *model_id,
+                          const char *token_text, int send_role) {
     char chunk[4096];
-    // Escape the token text for JSON
     char escaped[2048];
-    char *w = escaped;
-    for (const char *r = token_text; *r && w < escaped + sizeof(escaped) - 8; r++) {
-        switch (*r) {
-            case '"':  *w++ = '\\'; *w++ = '"';  break;
-            case '\\': *w++ = '\\'; *w++ = '\\'; break;
-            case '\n': *w++ = '\\'; *w++ = 'n';  break;
-            case '\r': *w++ = '\\'; *w++ = 'r';  break;
-            case '\t': *w++ = '\\'; *w++ = 't';  break;
-            default:   *w++ = *r; break;
-        }
+    json_escape_text(token_text ? token_text : "", escaped, sizeof(escaped));
+    int n;
+    if (send_role) {
+        n = snprintf(chunk, sizeof(chunk),
+            "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\","
+            "\"created\":%ld,\"model\":\"%s\","
+            "\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"%s\"},\"finish_reason\":null}]}\n\n",
+            request_id, created, model_id, escaped);
+    } else {
+        n = snprintf(chunk, sizeof(chunk),
+            "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\","
+            "\"created\":%ld,\"model\":\"%s\","
+            "\"choices\":[{\"index\":0,\"delta\":{\"content\":\"%s\"},\"finish_reason\":null}]}\n\n",
+            request_id, created, model_id, escaped);
     }
-    *w = '\0';
-    int n = snprintf(chunk, sizeof(chunk),
-        "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\","
-        "\"choices\":[{\"index\":0,\"delta\":{\"content\":\"%s\"},\"finish_reason\":null}]}\n\n",
-        request_id, escaped);
     ssize_t wr = write(fd, chunk, n);
     return (wr <= 0) ? -1 : 0;
 }
 
-static void sse_send_done(int fd, const char *request_id) {
-    char chunk[1024];
+static void sse_send_done(int fd, const char *request_id, long created, const char *model_id) {
+    char chunk[1400];
     int n = snprintf(chunk, sizeof(chunk),
         "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\","
+        "\"created\":%ld,\"model\":\"%s\","
         "\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"
         "data: [DONE]\n\n",
-        request_id);
+        request_id, created, model_id);
     http_write(fd, chunk, n);
 }
 
@@ -5850,11 +6081,560 @@ static const char *CORS_RESPONSE =
     "Access-Control-Max-Age: 86400\r\n"
     "\r\n";
 
+static PromptTokens *tokenize_user_turn(const char *user_content);
+static PromptTokens *tokenize_continuation_turn(const char *user_content);
+static PromptTokens *tokenize_tool_turn(const char *tool_content);
+static PromptTokens *tokenize_rendered_prompt(const char *prompt_text);
+static void reset_serve_state(ServeContext *ctx);
+
+static void send_chat_completion_json(int fd, const char *request_id, long created,
+                                      const char *model_id, const char *content,
+                                      int prompt_tokens, int completion_tokens) {
+    size_t cap = strlen(content) * 2 + 2048;
+    char *escaped = malloc(cap);
+    char *resp = malloc(cap + 1024);
+    if (!escaped || !resp) {
+        free(escaped); free(resp);
+        send_json_error(fd, 500, "server_error", "allocation failed");
+        return;
+    }
+    json_escape_text(content, escaped, cap);
+    int total_tokens = prompt_tokens + completion_tokens;
+    int n = snprintf(resp, cap + 1024,
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Type: application/json\r\n"
+        "Access-Control-Allow-Origin: *\r\n"
+        "Connection: close\r\n"
+        "\r\n"
+        "{\"id\":\"%s\",\"object\":\"chat.completion\",\"created\":%ld,\"model\":\"%s\","
+        "\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"%s\"},\"finish_reason\":\"stop\"}],"
+        "\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d}}\n",
+        request_id, created, model_id, escaped,
+        prompt_tokens, completion_tokens, total_tokens);
+    http_write(fd, resp, n);
+    free(escaped);
+    free(resp);
+}
+
+static void send_legacy_completion_json(int fd, const char *request_id, long created,
+                                        const char *model_id, const char *text,
+                                        int prompt_tokens, int completion_tokens) {
+    size_t cap = strlen(text) * 2 + 2048;
+    char *escaped = malloc(cap);
+    char *resp = malloc(cap + 1024);
+    if (!escaped || !resp) {
+        free(escaped); free(resp);
+        send_json_error(fd, 500, "server_error", "allocation failed");
+        return;
+    }
+    json_escape_text(text, escaped, cap);
+    int total_tokens = prompt_tokens + completion_tokens;
+    int n = snprintf(resp, cap + 1024,
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Type: application/json\r\n"
+        "Access-Control-Allow-Origin: *\r\n"
+        "Connection: close\r\n"
+        "\r\n"
+        "{\"id\":\"%s\",\"object\":\"text_completion\",\"created\":%ld,\"model\":\"%s\","
+        "\"choices\":[{\"index\":0,\"text\":\"%s\",\"finish_reason\":\"stop\"}],"
+        "\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d}}\n",
+        request_id, created, model_id, escaped,
+        prompt_tokens, completion_tokens, total_tokens);
+    http_write(fd, resp, n);
+    free(escaped);
+    free(resp);
+}
+
+static NSString *json_string_from_object(id obj) {
+    if (!obj || obj == [NSNull null]) return @"";
+    if ([obj isKindOfClass:[NSString class]]) return (NSString *)obj;
+    if ([obj isKindOfClass:[NSNumber class]]) return [(NSNumber *)obj stringValue];
+    if ([NSJSONSerialization isValidJSONObject:obj]) {
+        NSData *data = [NSJSONSerialization dataWithJSONObject:obj options:0 error:nil];
+        if (data) {
+            NSString *s = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+            if (s) return s;
+        }
+    }
+    return [obj description] ?: @"";
+}
+
+static NSString *render_message_content_object(id content) {
+    if (!content || content == [NSNull null]) return @"";
+    if ([content isKindOfClass:[NSString class]]) return (NSString *)content;
+    if ([content isKindOfClass:[NSArray class]]) {
+        NSMutableString *out = [NSMutableString string];
+        for (id item in (NSArray *)content) {
+            if (![item isKindOfClass:[NSDictionary class]]) continue;
+            id text = item[@"text"];
+            if ([text isKindOfClass:[NSString class]]) {
+                [out appendString:(NSString *)text];
+            }
+        }
+        return out;
+    }
+    return json_string_from_object(content);
+}
+
+static NSDictionary *parse_tool_call_block(NSString *block) {
+    if (!block || ![block isKindOfClass:[NSString class]] || block.length == 0) return nil;
+
+    // JSON-style tool call: {"name":"...","arguments":{...}}
+    NSString *trimmed = [block stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if ([trimmed hasPrefix:@"{"]) {
+        NSData *data = [trimmed dataUsingEncoding:NSUTF8StringEncoding];
+        if (data) {
+            id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+            if ([obj isKindOfClass:[NSDictionary class]]) {
+                NSDictionary *dict = (NSDictionary *)obj;
+                NSString *name = json_string_from_object(dict[@"name"]);
+                id args_obj = dict[@"arguments"];
+                NSString *args_json = nil;
+                if ([args_obj isKindOfClass:[NSString class]]) {
+                    args_json = (NSString *)args_obj;
+                } else if ([NSJSONSerialization isValidJSONObject:args_obj]) {
+                    NSData *args_data = [NSJSONSerialization dataWithJSONObject:args_obj options:0 error:nil];
+                    if (args_data) args_json = [[NSString alloc] initWithData:args_data encoding:NSUTF8StringEncoding];
+                } else if (args_obj) {
+                    args_json = json_string_from_object(args_obj);
+                }
+                return @{ @"name": name ?: @"", @"arguments": args_json ?: @"{}" };
+            }
+        }
+    }
+
+    // XML-ish format from Qwen chat template:
+    // <function=name><parameter=x>value</parameter>...</function>
+    NSRange fn_start = [trimmed rangeOfString:@"<function="];
+    if (fn_start.location != NSNotFound) {
+        NSUInteger cursor = NSMaxRange(fn_start);
+        NSRange gt = [trimmed rangeOfString:@">" options:0 range:NSMakeRange(cursor, trimmed.length - cursor)];
+        if (gt.location == NSNotFound) return nil;
+        NSString *name = [trimmed substringWithRange:NSMakeRange(cursor, gt.location - cursor)];
+        NSString *inner = [trimmed substringWithRange:NSMakeRange(NSMaxRange(gt), trimmed.length - NSMaxRange(gt))];
+        NSRange fn_end = [inner rangeOfString:@"</function>"];
+        if (fn_end.location != NSNotFound) {
+            inner = [inner substringToIndex:fn_end.location];
+        }
+
+        NSMutableDictionary *args = [NSMutableDictionary dictionary];
+        NSUInteger pos = 0;
+        while (pos < inner.length) {
+            NSRange pstart = [inner rangeOfString:@"<parameter=" options:0 range:NSMakeRange(pos, inner.length - pos)];
+            if (pstart.location == NSNotFound) break;
+            NSUInteger pcursor = NSMaxRange(pstart);
+            NSRange pgt = [inner rangeOfString:@">" options:0 range:NSMakeRange(pcursor, inner.length - pcursor)];
+            if (pgt.location == NSNotFound) break;
+            NSString *key = [inner substringWithRange:NSMakeRange(pcursor, pgt.location - pcursor)];
+            NSUInteger value_start = NSMaxRange(pgt);
+            NSRange pend = [inner rangeOfString:@"</parameter>" options:0 range:NSMakeRange(value_start, inner.length - value_start)];
+            if (pend.location == NSNotFound) break;
+            NSString *value = [inner substringWithRange:NSMakeRange(value_start, pend.location - value_start)];
+            args[key] = value ?: @"";
+            pos = NSMaxRange(pend);
+        }
+
+        NSData *args_data = [NSJSONSerialization dataWithJSONObject:args options:0 error:nil];
+        NSString *args_json = args_data ? [[NSString alloc] initWithData:args_data encoding:NSUTF8StringEncoding] : @"{}";
+        return @{ @"name": name ?: @"", @"arguments": args_json ?: @"{}" };
+    }
+
+    return nil;
+}
+
+static NSArray *extract_tool_calls_from_response(NSString *response, NSString **visible_out) {
+    if (!response) {
+        if (visible_out) *visible_out = @"";
+        return @[];
+    }
+
+    NSMutableArray *tool_calls = [NSMutableArray array];
+    NSMutableString *visible = [NSMutableString string];
+    NSUInteger pos = 0;
+    while (pos < response.length) {
+        NSRange open = [response rangeOfString:@"<tool_call>" options:0 range:NSMakeRange(pos, response.length - pos)];
+        if (open.location == NSNotFound) {
+            [visible appendString:[response substringFromIndex:pos]];
+            break;
+        }
+        if (open.location > pos) {
+            [visible appendString:[response substringWithRange:NSMakeRange(pos, open.location - pos)]];
+        }
+        NSUInteger body_start = NSMaxRange(open);
+        NSRange close = [response rangeOfString:@"</tool_call>" options:0 range:NSMakeRange(body_start, response.length - body_start)];
+        if (close.location == NSNotFound) {
+            [visible appendString:[response substringFromIndex:open.location]];
+            break;
+        }
+        NSString *block = [response substringWithRange:NSMakeRange(body_start, close.location - body_start)];
+        NSDictionary *spec = parse_tool_call_block(block);
+        if (spec) [tool_calls addObject:spec];
+        pos = NSMaxRange(close);
+    }
+
+    if (visible_out) *visible_out = [visible copy];
+    return tool_calls;
+}
+
+static void send_chat_completion_json_with_tools(int fd, const char *request_id, long created,
+                                                 const char *model_id, NSString *content,
+                                                 NSArray *tool_calls,
+                                                 int prompt_tokens, int completion_tokens) {
+    int total_tokens = prompt_tokens + completion_tokens;
+    if (!tool_calls || [tool_calls count] == 0) {
+        send_chat_completion_json(fd, request_id, created, model_id,
+                                  content ? [content UTF8String] : "",
+                                  prompt_tokens, completion_tokens);
+        return;
+    }
+
+    NSMutableString *resp = [NSMutableString stringWithCapacity:(content.length + 1024 + [tool_calls count] * 512)];
+    [resp appendString:@"HTTP/1.1 200 OK\r\n"];
+    [resp appendString:@"Content-Type: application/json\r\n"];
+    [resp appendString:@"Access-Control-Allow-Origin: *\r\n"];
+    [resp appendString:@"Connection: close\r\n\r\n"];
+    [resp appendFormat:@"{\"id\":\"%s\",\"object\":\"chat.completion\",\"created\":%ld,\"model\":\"%s\",", request_id, created, model_id];
+    [resp appendString:@"\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":null,\"tool_calls\":["];
+    for (NSUInteger i = 0; i < [tool_calls count]; i++) {
+        NSDictionary *call = tool_calls[i];
+        NSString *name = json_string_from_object(call[@"name"]);
+        NSString *args = json_string_from_object(call[@"arguments"]);
+        char escaped_name[1024];
+        char escaped_args[8192];
+        const char *name_c = name ? [name UTF8String] : "";
+        const char *args_c = args ? [args UTF8String] : "";
+        json_escape_text(name_c, escaped_name, sizeof(escaped_name));
+        json_escape_text(args_c, escaped_args, sizeof(escaped_args));
+        if (i > 0) [resp appendString:@","];
+        [resp appendFormat:@"{\"index\":%lu,\"id\":\"call_%s_%lu\",\"type\":\"function\",\"function\":{\"name\":\"%s\",\"arguments\":\"%s\"}}",
+                           (unsigned long)i, request_id, (unsigned long)i, escaped_name, escaped_args];
+    }
+    [resp appendString:@"]},\"finish_reason\":\"tool_calls\"}],"];
+    [resp appendFormat:@"\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d}}\n",
+                       prompt_tokens, completion_tokens, total_tokens];
+    http_write(fd, [resp UTF8String], (int)[resp lengthOfBytesUsingEncoding:NSUTF8StringEncoding]);
+}
+
+static void sse_send_final_content(int fd, const char *request_id, long created, const char *model_id,
+                                   const char *content) {
+    char *escaped = NULL;
+    size_t cap = strlen(content ? content : "") * 2 + 2048;
+    escaped = malloc(cap);
+    if (!escaped) return;
+    json_escape_text(content ? content : "", escaped, cap);
+    size_t chunk_cap = strlen(escaped) + 1024;
+    char *chunk = malloc(chunk_cap);
+    if (!chunk) { free(escaped); return; }
+    int n = snprintf(chunk, chunk_cap,
+        "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\","
+        "\"created\":%ld,\"model\":\"%s\","
+        "\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"%s\"},\"finish_reason\":\"stop\"}]}\n\n"
+        "data: [DONE]\n\n",
+        request_id, created, model_id, escaped);
+    http_write(fd, chunk, n);
+    free(escaped);
+    free(chunk);
+}
+
+static void sse_send_final_tool_calls(int fd, const char *request_id, long created, const char *model_id,
+                                      NSArray *tool_calls) {
+    if (!tool_calls || [tool_calls count] == 0) {
+        sse_send_done(fd, request_id, created, model_id);
+        return;
+    }
+    NSMutableString *resp = [NSMutableString stringWithCapacity:([tool_calls count] * 512 + 1024)];
+    [resp appendFormat:@"data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\",\"created\":%ld,\"model\":\"%s\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[", request_id, created, model_id];
+    for (NSUInteger i = 0; i < [tool_calls count]; i++) {
+        NSDictionary *call = tool_calls[i];
+        NSString *name = json_string_from_object(call[@"name"]);
+        NSString *args = json_string_from_object(call[@"arguments"]);
+        char escaped_name[1024];
+        char escaped_args[8192];
+        const char *name_c = name ? [name UTF8String] : "";
+        const char *args_c = args ? [args UTF8String] : "";
+        json_escape_text(name_c, escaped_name, sizeof(escaped_name));
+        json_escape_text(args_c, escaped_args, sizeof(escaped_args));
+        if (i > 0) [resp appendString:@","];
+        [resp appendFormat:@"{\"index\":%lu,\"id\":\"call_%s_%lu\",\"type\":\"function\",\"function\":{\"name\":\"%s\",\"arguments\":\"%s\"}}",
+                           (unsigned long)i, request_id, (unsigned long)i, escaped_name, escaped_args];
+    }
+    [resp appendString:@"]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"];
+    http_write(fd, [resp UTF8String], (int)[resp lengthOfBytesUsingEncoding:NSUTF8StringEncoding]);
+}
+
+static int run_completion_request(ServeContext *ctx, int client_fd,
+                                  const char *request_id, long created,
+                                  const char *model_id, const char *content,
+                                  int max_gen, int has_session,
+                                  const char *req_session_id,
+                                  int stream, int legacy_completion,
+                                  int use_full_prompt, int request_has_tools,
+                                  int content_is_tool_turn) {
+    int is_continuation = (!use_full_prompt && has_session &&
+                           ctx->active_session_id[0] != '\0' &&
+                           strcmp(req_session_id, ctx->active_session_id) == 0);
+
+    fprintf(stderr, "[serve] %s content=%zu chars, max_tokens=%d, session=%s%s\n",
+            request_id, strlen(content), max_gen,
+            has_session ? req_session_id : "(none)",
+            is_continuation ? " [CONTINUE]" : " [NEW]");
+
+    PromptTokens *pt;
+    if (use_full_prompt) {
+        pt = tokenize_rendered_prompt(content);
+    } else if (!legacy_completion && is_continuation) {
+        pt = content_is_tool_turn ? tokenize_tool_turn(content) : tokenize_continuation_turn(content);
+    } else {
+        pt = tokenize_user_turn(content);
+    }
+    if (!pt) {
+        send_json_error(client_fd, 500, "server_error", "tokenization failed");
+        return -1;
+    }
+
+    fprintf(stderr, "[serve] %s prompt=%d tokens%s\n", request_id, pt->count,
+            is_continuation ? " (continuation — skipping snapshot restore)" : "");
+
+    int pos;
+    if (use_full_prompt) {
+        reset_serve_state(ctx);
+        pos = 0;
+        if (!legacy_completion && has_session) {
+            strncpy(ctx->active_session_id, req_session_id, sizeof(ctx->active_session_id) - 1);
+            ctx->active_session_id[sizeof(ctx->active_session_id) - 1] = '\0';
+        } else {
+            ctx->active_session_id[0] = '\0';
+        }
+    } else if (!legacy_completion && is_continuation) {
+        pos = ctx->session_pos;
+    } else {
+        for (int i = 0; i < NUM_LAYERS; i++) {
+            if (ctx->kv_caches[i] && ctx->kv_snapshots[i].k_snapshot) {
+                size_t sz = ctx->sys_prompt_len * ctx->kv_dim * sizeof(float);
+                memcpy(ctx->kv_caches[i]->k_cache, ctx->kv_snapshots[i].k_snapshot, sz);
+                memcpy(ctx->kv_caches[i]->v_cache, ctx->kv_snapshots[i].v_snapshot, sz);
+                ctx->kv_caches[i]->len = ctx->kv_snapshots[i].len;
+                if (g_metal) {
+                    int fa_idx = (i + 1) / FULL_ATTN_INTERVAL - 1;
+                    if (fa_idx >= 0 && fa_idx < NUM_FULL_ATTN_LAYERS) {
+                        memcpy([g_metal->buf_kv_k[fa_idx] contents], ctx->kv_snapshots[i].k_snapshot, sz);
+                        memcpy([g_metal->buf_kv_v[fa_idx] contents], ctx->kv_snapshots[i].v_snapshot, sz);
+                    }
+                }
+            } else if (ctx->kv_caches[i]) {
+                ctx->kv_caches[i]->len = 0;
+            }
+            if (ctx->layer_states[i] && ctx->la_conv_snapshots[i]) {
+                LinearAttnState *s = (LinearAttnState *)ctx->layer_states[i];
+                memcpy(s->conv_state, ctx->la_conv_snapshots[i], ctx->conv_state_size);
+                memcpy(s->ssm_state, ctx->la_ssm_snapshots[i], ctx->ssm_state_size);
+            } else if (ctx->layer_states[i]) {
+                LinearAttnState *s = (LinearAttnState *)ctx->layer_states[i];
+                memset(s->conv_state, 0, ctx->conv_state_size);
+                memset(s->ssm_state, 0, ctx->ssm_state_size);
+            }
+        }
+        if (g_metal && g_metal->delta_net_step) {
+            for (int i = 0; i < NUM_LINEAR_LAYERS; i++) {
+                if (ctx->gpu_delta_snapshots[i] && g_metal->buf_delta_state[i])
+                    memcpy([g_metal->buf_delta_state[i] contents],
+                           ctx->gpu_delta_snapshots[i], 64*128*128*sizeof(float));
+                if (ctx->gpu_conv_snapshots[i] && g_metal->buf_conv_state[i])
+                    memcpy([g_metal->buf_conv_state[i] contents],
+                           ctx->gpu_conv_snapshots[i], 3*12288*sizeof(float));
+            }
+        } else {
+            reset_delta_net_state();
+        }
+        pos = ctx->sys_prompt_len;
+        if (!legacy_completion && has_session) {
+            strncpy(ctx->active_session_id, req_session_id, sizeof(ctx->active_session_id) - 1);
+            ctx->active_session_id[sizeof(ctx->active_session_id) - 1] = '\0';
+        } else {
+            ctx->active_session_id[0] = '\0';
+        }
+    }
+    if (g_cache_telemetry_enabled) cache_telemetry_reset();
+
+    if (stream) http_write_str(client_fd, SSE_HEADERS);
+
+    double t_prefill = now_ms();
+    float *serve_embed_batch = NULL;
+    if (pt->count > 1) {
+        serve_embed_batch = malloc((size_t)pt->count * HIDDEN_DIM * sizeof(float));
+        for (int i = 0; i < pt->count; i++) {
+            embed_lookup(ctx->wf, pt->ids[i], serve_embed_batch + (size_t)i * HIDDEN_DIM);
+        }
+    }
+    for (int i = 0; i < pt->count - 1; i++) {
+        cache_telemetry_note_token();
+        if (serve_embed_batch) memcpy(ctx->hidden, serve_embed_batch + (size_t)i * HIDDEN_DIM, HIDDEN_DIM * sizeof(float));
+        else embed_lookup(ctx->wf, pt->ids[i], ctx->hidden);
+        for (int layer = 0; layer < NUM_LAYERS; layer++) {
+            int is_full = ((layer + 1) % FULL_ATTN_INTERVAL == 0);
+            fused_layer_forward(ctx->wf, layer, ctx->hidden,
+                                is_full ? ctx->kv_caches[layer] : NULL,
+                                is_full ? NULL : ctx->layer_states[layer],
+                                pos,
+                                ctx->layer_mmaps[layer] != MAP_FAILED ? ctx->layer_mmaps[layer] : NULL,
+                                ctx->K, ctx->layer_fds[layer]);
+        }
+        discard_deferred_experts();
+        pos++;
+    }
+    {
+        cache_telemetry_note_token();
+        if (serve_embed_batch) memcpy(ctx->hidden, serve_embed_batch + (size_t)(pt->count - 1) * HIDDEN_DIM, HIDDEN_DIM * sizeof(float));
+        else embed_lookup(ctx->wf, pt->ids[0], ctx->hidden);
+        for (int layer = 0; layer < NUM_LAYERS; layer++) {
+            int is_full = ((layer + 1) % FULL_ATTN_INTERVAL == 0);
+            fused_layer_forward(ctx->wf, layer, ctx->hidden,
+                                is_full ? ctx->kv_caches[layer] : NULL,
+                                is_full ? NULL : ctx->layer_states[layer],
+                                pos,
+                                ctx->layer_mmaps[layer] != MAP_FAILED ? ctx->layer_mmaps[layer] : NULL,
+                                ctx->K, ctx->layer_fds[layer]);
+        }
+        complete_deferred_experts();
+        pos++;
+    }
+    if (serve_embed_batch) { free(serve_embed_batch); serve_embed_batch = NULL; }
+    fprintf(stderr, "[serve] %s prefill=%d tokens in %.0fms\n", request_id, pt->count, now_ms() - t_prefill);
+
+    if (ctx->final_norm_w) {
+        float *normed = malloc(HIDDEN_DIM * sizeof(float));
+        cpu_rms_norm(ctx->hidden, ctx->final_norm_w, normed, HIDDEN_DIM, RMS_NORM_EPS);
+        memcpy(ctx->hidden, normed, HIDDEN_DIM * sizeof(float));
+        free(normed);
+    }
+    lm_head_forward(ctx->wf, ctx->hidden, ctx->logits);
+    int next_token = cpu_argmax(ctx->logits, VOCAB_SIZE);
+    fprintf(stderr, "[serve] %s first_token=%d (\"%s\")\n", request_id, next_token, decode_token(ctx->vocab, next_token));
+
+    double t_gen = now_ms();
+    int gen_count = 0;
+    int in_think = 0;
+    int think_tokens = 0;
+    int buffer_only_mode = stream && request_has_tools;
+    char *gen_response = calloc(1, 256 * 1024);
+    int gen_resp_len = 0;
+    int sent_first_chunk = 0;
+
+    for (int gen = 0; gen < max_gen; gen++) {
+        if (next_token == EOS_TOKEN_1 || next_token == EOS_TOKEN_2) {
+            cache_telemetry_note_token();
+            embed_lookup(ctx->wf, next_token, ctx->hidden);
+            for (int layer = 0; layer < NUM_LAYERS; layer++) {
+                int is_full = ((layer + 1) % FULL_ATTN_INTERVAL == 0);
+                fused_layer_forward(ctx->wf, layer, ctx->hidden,
+                                    is_full ? ctx->kv_caches[layer] : NULL,
+                                    is_full ? NULL : ctx->layer_states[layer],
+                                    pos,
+                                    ctx->layer_mmaps[layer] != MAP_FAILED ? ctx->layer_mmaps[layer] : NULL,
+                                    ctx->K, ctx->layer_fds[layer]);
+            }
+            discard_deferred_experts();
+            pos++;
+            break;
+        }
+
+        if (next_token == THINK_START_TOKEN) in_think = 1;
+        if (next_token == THINK_END_TOKEN) in_think = 0;
+        if (in_think) {
+            think_tokens++;
+            if (g_think_budget > 0 && think_tokens >= g_think_budget) {
+                next_token = THINK_END_TOKEN;
+                in_think = 0;
+            }
+        }
+
+        const char *tok_str = decode_token(ctx->vocab, next_token);
+        if (!in_think && tok_str && gen_resp_len + (int)strlen(tok_str) < 256*1024 - 1) {
+            int tlen = (int)strlen(tok_str);
+            memcpy(gen_response + gen_resp_len, tok_str, tlen);
+            gen_resp_len += tlen;
+            gen_response[gen_resp_len] = 0;
+        }
+        if (stream && !buffer_only_mode) {
+            if (sse_send_delta(client_fd, request_id, created, model_id, tok_str, !sent_first_chunk) < 0) {
+                fprintf(stderr, "[serve] %s client disconnected, stopping generation\n", request_id);
+                break;
+            }
+            sent_first_chunk = 1;
+        }
+        gen_count++;
+
+        cache_telemetry_note_token();
+        embed_lookup(ctx->wf, next_token, ctx->hidden);
+        for (int layer = 0; layer < NUM_LAYERS; layer++) {
+            int is_full = ((layer + 1) % FULL_ATTN_INTERVAL == 0);
+            fused_layer_forward(ctx->wf, layer, ctx->hidden,
+                                is_full ? ctx->kv_caches[layer] : NULL,
+                                is_full ? NULL : ctx->layer_states[layer],
+                                pos,
+                                ctx->layer_mmaps[layer] != MAP_FAILED ? ctx->layer_mmaps[layer] : NULL,
+                                ctx->K, ctx->layer_fds[layer]);
+        }
+        complete_deferred_experts();
+        pos++;
+
+        if (ctx->final_norm_w) {
+            float *normed = malloc(HIDDEN_DIM * sizeof(float));
+            cpu_rms_norm(ctx->hidden, ctx->final_norm_w, normed, HIDDEN_DIM, RMS_NORM_EPS);
+            memcpy(ctx->hidden, normed, HIDDEN_DIM * sizeof(float));
+            free(normed);
+        }
+        lm_head_forward(ctx->wf, ctx->hidden, ctx->logits);
+        next_token = cpu_argmax(ctx->logits, VOCAB_SIZE);
+    }
+
+    NSString *response_text = [[NSString alloc] initWithUTF8String:gen_response ? gen_response : ""] ?: @"";
+    NSString *visible_text = response_text;
+    NSArray *tool_calls = @[];
+    if (request_has_tools) {
+        tool_calls = extract_tool_calls_from_response(response_text, &visible_text);
+    }
+
+    if (stream) {
+        if (buffer_only_mode) {
+            if (request_has_tools && [tool_calls count] > 0) {
+                sse_send_final_tool_calls(client_fd, request_id, created, model_id, tool_calls);
+            } else {
+                sse_send_final_content(client_fd, request_id, created, model_id, [visible_text UTF8String]);
+            }
+        } else {
+            sse_send_done(client_fd, request_id, created, model_id);
+        }
+    } else if (legacy_completion) {
+        send_legacy_completion_json(client_fd, request_id, created, model_id, gen_response, pt->count, gen_count);
+    } else if (request_has_tools) {
+        send_chat_completion_json_with_tools(client_fd, request_id, created, model_id,
+                                             visible_text, tool_calls, pt->count, gen_count);
+    } else {
+        send_chat_completion_json(client_fd, request_id, created, model_id, gen_response, pt->count, gen_count);
+    }
+
+    ctx->session_pos = pos;
+    fprintf(stderr, "[serve] %s session_pos=%d (session=%s)\n",
+            request_id, ctx->session_pos,
+            ctx->active_session_id[0] ? ctx->active_session_id : "(none)");
+    fprintf(stderr, "[serve] %s generated=%d tokens in %.0fms (%.2f tok/s)\n",
+            request_id, gen_count, now_ms() - t_gen,
+            gen_count > 0 ? gen_count * 1000.0 / (now_ms() - t_gen) : 0.0);
+    if (g_expert_cache) cache_telemetry_print(g_expert_cache->hits, g_expert_cache->misses);
+    else if (g_malloc_cache) cache_telemetry_print(g_malloc_cache->hits, g_malloc_cache->misses);
+
+    free(gen_response);
+    free(pt->ids);
+    free(pt);
+    return 0;
+}
+
 // Tokenize a user turn (system prompt already cached in KV).
 // Only encodes: <|im_start|>user\n{content}<|im_end|>\n<|im_start|>assistant\n
 static PromptTokens *tokenize_user_turn(const char *user_content) {
     const char *prefix = "<|im_start|>user\n";
-    const char *suffix = "<|im_end|>\n<|im_start|>assistant\n";
+    const char *suffix = "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
 
     size_t prompt_len = strlen(prefix) + strlen(user_content) + strlen(suffix) + 1;
     char *prompt = malloc(prompt_len);
@@ -5869,10 +6649,8 @@ static PromptTokens *tokenize_user_turn(const char *user_content) {
 // Prefixes with <|im_end|>\n to close the previous assistant turn, then the new user turn.
 // Used when the KV cache already contains the prior conversation state.
 static PromptTokens *tokenize_continuation_turn(const char *user_content) {
-    // EOS/<|im_end|> is already in the state (fed through model at end of generation)
-    // Just need the newline + new user turn + assistant prompt
     const char *prefix = "\n<|im_start|>user\n";
-    const char *suffix = "<|im_end|>\n<|im_start|>assistant\n";
+    const char *suffix = "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
 
     size_t prompt_len = strlen(prefix) + strlen(user_content) + strlen(suffix) + 1;
     char *prompt = malloc(prompt_len);
@@ -5883,7 +6661,51 @@ static PromptTokens *tokenize_continuation_turn(const char *user_content) {
     return pt;
 }
 
-// Load custom system prompt from ~/.flash-moe/system.md, or use default
+static PromptTokens *tokenize_tool_turn(const char *tool_content) {
+    const char *prefix = "\n<|im_start|>user\n<tool_response>\n";
+    const char *suffix = "\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
+
+    size_t prompt_len = strlen(prefix) + strlen(tool_content) + strlen(suffix) + 1;
+    char *prompt = malloc(prompt_len);
+    if (!prompt) return NULL;
+    snprintf(prompt, prompt_len, "%s%s%s", prefix, tool_content, suffix);
+    PromptTokens *pt = encode_prompt_text_to_tokens(prompt);
+    free(prompt);
+    return pt;
+}
+
+static PromptTokens *tokenize_rendered_prompt(const char *prompt_text) {
+    return encode_prompt_text_to_tokens(prompt_text);
+}
+
+static void reset_serve_state(ServeContext *ctx) {
+    if (!ctx) return;
+    for (int i = 0; i < NUM_LAYERS; i++) {
+        if (ctx->kv_caches[i]) {
+            ctx->kv_caches[i]->len = 0;
+        }
+        if (ctx->layer_states[i]) {
+            LinearAttnState *s = (LinearAttnState *)ctx->layer_states[i];
+            memset(s->conv_state, 0, ctx->conv_state_size);
+            memset(s->ssm_state, 0, ctx->ssm_state_size);
+        }
+    }
+    if (g_metal && g_metal->delta_net_step) {
+        for (int i = 0; i < NUM_LINEAR_LAYERS; i++) {
+            if (g_metal->buf_delta_state[i]) {
+                memset([g_metal->buf_delta_state[i] contents], 0, 64 * 128 * 128 * sizeof(float));
+            }
+            if (g_metal->buf_conv_state[i]) {
+                memset([g_metal->buf_conv_state[i] contents], 0, 3 * 12288 * sizeof(float));
+            }
+        }
+    } else {
+        reset_delta_net_state();
+    }
+    ctx->session_pos = 0;
+    ctx->active_session_id[0] = '\0';
+}
+
 static char *load_system_prompt(void) {
     const char *home = getenv("HOME");
     if (home) {
@@ -5902,22 +6724,159 @@ static char *load_system_prompt(void) {
             return buf;
         }
     }
-    return strdup("You are a helpful assistant. /think");
+    return strdup("You are a helpful assistant.");
+}
+
+static void append_prompt_tool_call(NSMutableString *prompt, NSDictionary *tool_call) {
+    if (!tool_call || ![tool_call isKindOfClass:[NSDictionary class]]) return;
+    id fn_obj = tool_call[@"function"];
+    NSDictionary *fn = [fn_obj isKindOfClass:[NSDictionary class]] ? (NSDictionary *)fn_obj : tool_call;
+    NSString *name = json_string_from_object(fn[@"name"]);
+    id args_obj = fn[@"arguments"] ?: tool_call[@"arguments"];
+
+    char escaped_name[1024];
+    const char *name_c = name ? [name UTF8String] : "";
+    json_escape_text(name_c, escaped_name, sizeof(escaped_name));
+    [prompt appendFormat:@"<tool_call>\n<function=%s>\n", escaped_name];
+
+    NSDictionary *args_dict = nil;
+    if ([args_obj isKindOfClass:[NSString class]]) {
+        NSData *args_data = [(NSString *)args_obj dataUsingEncoding:NSUTF8StringEncoding];
+        if (args_data) {
+            id parsed = [NSJSONSerialization JSONObjectWithData:args_data options:0 error:nil];
+            if ([parsed isKindOfClass:[NSDictionary class]]) args_dict = parsed;
+        }
+    } else if ([args_obj isKindOfClass:[NSDictionary class]]) {
+        args_dict = (NSDictionary *)args_obj;
+    }
+
+    if (args_dict) {
+        for (NSString *key in args_dict) {
+            [prompt appendFormat:@"<parameter=%@>\n", key];
+            NSString *value = render_message_content_object(args_dict[key]);
+            [prompt appendString:value ?: @""];
+            [prompt appendString:@"\n</parameter>\n"];
+        }
+    } else if (args_obj) {
+        NSString *value = render_message_content_object(args_obj);
+        if (value.length > 0) {
+            [prompt appendString:@"<parameter=arguments>\n"];
+            [prompt appendString:value];
+            [prompt appendString:@"\n</parameter>\n"];
+        }
+    }
+
+    [prompt appendString:@"</function>\n</tool_call>"];
+}
+
+static NSString *render_openai_chat_prompt(NSArray *messages, NSArray *tools, NSString *default_system_prompt) {
+    NSMutableString *prompt = [NSMutableString string];
+    NSString *base_system = default_system_prompt.length > 0 ? default_system_prompt : @"You are a helpful assistant.";
+    NSDictionary *first_msg = ([messages isKindOfClass:[NSArray class]] && [messages count] > 0 && [messages[0] isKindOfClass:[NSDictionary class]]) ? messages[0] : nil;
+    NSString *first_role = first_msg ? json_string_from_object(first_msg[@"role"]) : @"";
+    NSString *request_system = (first_msg && [first_role isEqualToString:@"system"]) ? render_message_content_object(first_msg[@"content"]) : @"";
+    BOOL has_tools = [tools isKindOfClass:[NSArray class]] && [tools count] > 0;
+
+    if (has_tools) {
+        [prompt appendString:@"<|im_start|>system\n"];
+        [prompt appendString:@"# Tools\n\nYou have access to the following functions:\n\n<tools>"];
+        for (id tool in tools) {
+            [prompt appendString:@"\n"];
+            [prompt appendString:json_string_from_object(tool)];
+        }
+        [prompt appendString:@"\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>"];
+        if (base_system.length > 0) {
+            [prompt appendFormat:@"\n\n%@", base_system];
+        }
+        if (request_system.length > 0) {
+            [prompt appendFormat:@"\n\n%@", request_system];
+        }
+        [prompt appendString:@"<|im_end|>\n"];
+    } else if (request_system.length > 0) {
+        [prompt appendFormat:@"<|im_start|>system\n%@<|im_end|>\n", request_system];
+    } else if (base_system.length > 0) {
+        [prompt appendFormat:@"<|im_start|>system\n%@<|im_end|>\n", base_system];
+    }
+
+    BOOL in_tool_block = NO;
+    for (NSUInteger i = ([first_role isEqualToString:@"system"] ? 1 : 0); i < [messages count]; i++) {
+        id msg_obj = messages[i];
+        if (![msg_obj isKindOfClass:[NSDictionary class]]) continue;
+        NSDictionary *msg = (NSDictionary *)msg_obj;
+        NSString *role = json_string_from_object(msg[@"role"]);
+        NSString *content = render_message_content_object(msg[@"content"]);
+
+        if ([role isEqualToString:@"system"]) {
+            continue;
+        } else if ([role isEqualToString:@"user"]) {
+            [prompt appendFormat:@"<|im_start|>user\n%@<|im_end|>\n", content];
+        } else if ([role isEqualToString:@"assistant"]) {
+            [prompt appendString:@"<|im_start|>assistant\n"];
+            if (content.length > 0) {
+                [prompt appendString:content];
+            }
+            NSArray *tool_calls = [msg[@"tool_calls"] isKindOfClass:[NSArray class]] ? msg[@"tool_calls"] : nil;
+            if (tool_calls.count > 0) {
+                if (content.length > 0) [prompt appendString:@"\n\n"];
+                for (NSUInteger j = 0; j < [tool_calls count]; j++) {
+                    if (j > 0) [prompt appendString:@"\n"];
+                    append_prompt_tool_call(prompt, tool_calls[j]);
+                }
+            }
+            [prompt appendString:@"<|im_end|>\n"];
+        } else if ([role isEqualToString:@"tool"]) {
+            if (!in_tool_block) {
+                [prompt appendString:@"<|im_start|>user"];
+                in_tool_block = YES;
+            }
+            [prompt appendFormat:@"\n<tool_response>\n%@\n</tool_response>", content];
+            BOOL next_is_tool = NO;
+            if (i + 1 < [messages count]) {
+                id next_obj = messages[i + 1];
+                if ([next_obj isKindOfClass:[NSDictionary class]]) {
+                    next_is_tool = [json_string_from_object(((NSDictionary *)next_obj)[@"role"]) isEqualToString:@"tool"];
+                }
+            }
+            if (!next_is_tool) {
+                [prompt appendString:@"<|im_end|>\n"];
+                in_tool_block = NO;
+            }
+        }
+    }
+
+    [prompt appendString:@"<|im_start|>assistant\n<think>\n\n</think>\n\n"];
+    return prompt;
+}
+
+// Tokenize only the system turn for serve-mode snapshot caching.
+static PromptTokens *tokenize_system_prompt_only(void) {
+    static char *sys_prompt_text = NULL;
+    if (!sys_prompt_text) sys_prompt_text = load_system_prompt();
+
+    size_t sys_len = strlen(sys_prompt_text);
+    size_t total = 24 + sys_len + 16;  // tags + newline + NUL
+    char *prompt = malloc(total);
+    if (!prompt) return NULL;
+    snprintf(prompt, total, "<|im_start|>system\n%s<|im_end|>\n", sys_prompt_text);
+    PromptTokens *pt = encode_prompt_text_to_tokens(prompt);
+    free(prompt);
+    return pt;
 }
 
 // Tokenize a full chat message (system prompt + user turn) for first-time use.
+__attribute__((unused))
 static PromptTokens *tokenize_chat_message(const char *user_content) {
     static char *sys_prompt_text = NULL;
     if (!sys_prompt_text) sys_prompt_text = load_system_prompt();
 
-    // Build: <|im_start|>system\n{sys_prompt}<|im_end|>\n<|im_start|>user\n{content}<|im_end|>\n<|im_start|>assistant\n
+    // Build: <|im_start|>system\n{sys_prompt}<|im_end|>\n<|im_start|>user\n{content}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n
     size_t sys_len = strlen(sys_prompt_text);
     size_t user_len = strlen(user_content);
-    size_t total = 30 + sys_len + 30 + user_len + 40;  // generous padding for tags
+    size_t total = 30 + sys_len + 30 + user_len + strlen(ASSISTANT_GEN_PROMPT) + 8;
     char *prompt = malloc(total);
     if (!prompt) return NULL;
-    snprintf(prompt, total, "<|im_start|>system\n%s<|im_end|>\n<|im_start|>user\n%s<|im_end|>\n<|im_start|>assistant\n",
-             sys_prompt_text, user_content);
+    snprintf(prompt, total, "<|im_start|>system\n%s<|im_end|>\n<|im_start|>user\n%s<|im_end|>\n%s",
+             sys_prompt_text, user_content, ASSISTANT_GEN_PROMPT);
     PromptTokens *pt = encode_prompt_text_to_tokens(prompt);
     free(prompt);
     return pt;
@@ -5927,9 +6886,9 @@ static PromptTokens *tokenize_chat_message(const char *user_content) {
 __attribute__((unused))
 static PromptTokens *tokenize_chat_message_old(const char *user_content) {
     const char *prefix =
-        "<|im_start|>system\nYou are a helpful assistant. /think<|im_end|>\n"
+        "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n"
         "<|im_start|>user\n";
-    const char *suffix = "<|im_end|>\n<|im_start|>assistant\n";
+    const char *suffix = "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
 
     size_t prompt_len = strlen(prefix) + strlen(user_content) + strlen(suffix) + 1;
     char *prompt = malloc(prompt_len);
@@ -6002,7 +6961,7 @@ static void serve_loop(
     // Save the resulting KV cache + linear attention state as a snapshot.
     // On each request, restore the snapshot instead of re-prefilling.
     fprintf(stderr, "[serve] Pre-caching system prompt...\n");
-    PromptTokens *sys_pt = tokenize_chat_message("");  // empty user = just system prompt
+    PromptTokens *sys_pt = tokenize_system_prompt_only();
     int sys_pos = 0;
     if (sys_pt && sys_pt->count > 0) {
         // Pre-embed all system prompt tokens
@@ -6064,67 +7023,53 @@ static void serve_loop(
 
     // Save snapshot of KV caches + linear attention state after system prompt
     // These are restored at the start of each request instead of resetting to zero
-    typedef struct {
-        float *k_snapshot;
-        float *v_snapshot;
-        int len;
-    } KVSnapshot;
-    KVSnapshot kv_snapshots[NUM_LAYERS];
-    memset(kv_snapshots, 0, sizeof(kv_snapshots));
-
-    // Linear attention snapshots
-    float *la_conv_snapshots[NUM_LAYERS];
-    float *la_ssm_snapshots[NUM_LAYERS];
-    memset(la_conv_snapshots, 0, sizeof(la_conv_snapshots));
-    memset(la_ssm_snapshots, 0, sizeof(la_ssm_snapshots));
-
-    size_t kv_dim = NUM_KV_HEADS * HEAD_DIM;
-    size_t conv_state_size = (CONV_KERNEL_SIZE - 1) * LINEAR_CONV_DIM * sizeof(float);
-    size_t ssm_state_size = LINEAR_NUM_V_HEADS * LINEAR_VALUE_DIM * LINEAR_KEY_DIM * sizeof(float);
+    ServeContext ctx = {0};
+    ctx.wf = wf;
+    ctx.vocab = vocab;
+    ctx.layer_states = layer_states;
+    ctx.kv_caches = kv_caches;
+    ctx.layer_mmaps = layer_mmaps;
+    ctx.layer_fds = layer_fds;
+    ctx.hidden = hidden;
+    ctx.logits = logits;
+    ctx.final_norm_w = final_norm_w;
+    ctx.K = K;
+    ctx.kv_dim = NUM_KV_HEADS * HEAD_DIM;
+    ctx.conv_state_size = (CONV_KERNEL_SIZE - 1) * LINEAR_CONV_DIM * sizeof(float);
+    ctx.ssm_state_size = LINEAR_NUM_V_HEADS * LINEAR_VALUE_DIM * LINEAR_KEY_DIM * sizeof(float);
 
     for (int i = 0; i < NUM_LAYERS; i++) {
         if (kv_caches[i]) {
-            size_t sz = sys_pos * kv_dim * sizeof(float);
-            kv_snapshots[i].k_snapshot = malloc(sz);
-            kv_snapshots[i].v_snapshot = malloc(sz);
-            memcpy(kv_snapshots[i].k_snapshot, kv_caches[i]->k_cache, sz);
-            memcpy(kv_snapshots[i].v_snapshot, kv_caches[i]->v_cache, sz);
-            kv_snapshots[i].len = kv_caches[i]->len;
+            size_t sz = sys_pos * ctx.kv_dim * sizeof(float);
+            ctx.kv_snapshots[i].k_snapshot = malloc(sz);
+            ctx.kv_snapshots[i].v_snapshot = malloc(sz);
+            memcpy(ctx.kv_snapshots[i].k_snapshot, kv_caches[i]->k_cache, sz);
+            memcpy(ctx.kv_snapshots[i].v_snapshot, kv_caches[i]->v_cache, sz);
+            ctx.kv_snapshots[i].len = kv_caches[i]->len;
         }
         if (layer_states[i]) {
             LinearAttnState *s = (LinearAttnState *)layer_states[i];
-            la_conv_snapshots[i] = malloc(conv_state_size);
-            la_ssm_snapshots[i] = malloc(ssm_state_size);
-            memcpy(la_conv_snapshots[i], s->conv_state, conv_state_size);
-            memcpy(la_ssm_snapshots[i], s->ssm_state, ssm_state_size);
+            ctx.la_conv_snapshots[i] = malloc(ctx.conv_state_size);
+            ctx.la_ssm_snapshots[i] = malloc(ctx.ssm_state_size);
+            memcpy(ctx.la_conv_snapshots[i], s->conv_state, ctx.conv_state_size);
+            memcpy(ctx.la_ssm_snapshots[i], s->ssm_state, ctx.ssm_state_size);
         }
     }
-    // Also snapshot GPU delta-net state
-    void *gpu_delta_snapshots[NUM_LINEAR_LAYERS];
-    void *gpu_conv_snapshots[NUM_LINEAR_LAYERS];
-    memset(gpu_delta_snapshots, 0, sizeof(gpu_delta_snapshots));
-    memset(gpu_conv_snapshots, 0, sizeof(gpu_conv_snapshots));
     if (g_metal && g_metal->delta_net_step) {
         for (int i = 0; i < NUM_LINEAR_LAYERS; i++) {
             if (g_metal->buf_delta_state[i]) {
                 size_t sz = 64*128*128*sizeof(float);
-                gpu_delta_snapshots[i] = malloc(sz);
-                memcpy(gpu_delta_snapshots[i], [g_metal->buf_delta_state[i] contents], sz);
+                ctx.gpu_delta_snapshots[i] = malloc(sz);
+                memcpy(ctx.gpu_delta_snapshots[i], [g_metal->buf_delta_state[i] contents], sz);
             }
             if (g_metal->buf_conv_state[i]) {
                 size_t sz = 3*12288*sizeof(float);
-                gpu_conv_snapshots[i] = malloc(sz);
-                memcpy(gpu_conv_snapshots[i], [g_metal->buf_conv_state[i] contents], sz);
+                ctx.gpu_conv_snapshots[i] = malloc(sz);
+                memcpy(ctx.gpu_conv_snapshots[i], [g_metal->buf_conv_state[i] contents], sz);
             }
         }
     }
-    int sys_prompt_len = sys_pos;  // number of tokens in system prompt cache
-
-    // ---- Session state: track one active conversation session ----
-    // The KV caches + linear attention state ARE the session.
-    // We just track whether to restore from snapshot (new session) or continue (same session).
-    char active_session_id[64] = {0};
-    int session_pos = 0;  // RoPE position after last generation for the active session
+    ctx.sys_prompt_len = sys_pos;  // number of tokens in system prompt cache
 
     for (;;) {
         struct sockaddr_in client_addr;
@@ -6164,317 +7109,153 @@ static void serve_loop(
 
         // GET /v1/models
         if (strcmp(method, "GET") == 0 && strcmp(path, "/v1/models") == 0) {
-            const char *resp =
+            char resp[1024];
+            int n = snprintf(resp, sizeof(resp),
                 "HTTP/1.1 200 OK\r\n"
                 "Content-Type: application/json\r\n"
                 "Access-Control-Allow-Origin: *\r\n"
                 "Connection: close\r\n"
                 "\r\n"
-                "{\"object\":\"list\",\"data\":[{\"id\":\"qwen3.5-397b-a17b\","
-                "\"object\":\"model\",\"owned_by\":\"local\"}]}\n";
-            http_write_str(client_fd, resp);
+                "{\"object\":\"list\",\"data\":[{\"id\":\"%s\",\"object\":\"model\",\"created\":%d,\"owned_by\":\"local\"}]}\n",
+                OPENAI_MODEL_ID, OPENAI_MODEL_CREATED);
+            http_write(client_fd, resp, n);
             free(reqbuf); close(client_fd);
             continue;
         }
 
-        // POST /v1/chat/completions
-        if (strcmp(method, "POST") == 0 && strcmp(path, "/v1/chat/completions") == 0) {
-            // Find body (after \r\n\r\n)
+        // GET /v1/models/{id}
+        if (strcmp(method, "GET") == 0 && strncmp(path, "/v1/models/", 11) == 0) {
+            const char *req_model = path + 11;
+            if (strcmp(req_model, OPENAI_MODEL_ID) != 0) {
+                send_json_error(client_fd, 404, "not_found_error", "model not found");
+            } else {
+                char resp[1024];
+                int n = snprintf(resp, sizeof(resp),
+                    "HTTP/1.1 200 OK\r\n"
+                    "Content-Type: application/json\r\n"
+                    "Access-Control-Allow-Origin: *\r\n"
+                    "Connection: close\r\n"
+                    "\r\n"
+                    "{\"id\":\"%s\",\"object\":\"model\",\"created\":%d,\"owned_by\":\"local\"}\n",
+                    OPENAI_MODEL_ID, OPENAI_MODEL_CREATED);
+                http_write(client_fd, resp, n);
+            }
+            free(reqbuf); close(client_fd);
+            continue;
+        }
+
+        // POST /v1/chat/completions or /v1/completions
+        if (strcmp(method, "POST") == 0 &&
+            (strcmp(path, "/v1/chat/completions") == 0 || strcmp(path, "/v1/completions") == 0)) {
+            int is_legacy_completion = (strcmp(path, "/v1/completions") == 0);
             char *body = strstr(reqbuf, "\r\n\r\n");
             if (!body) {
-                http_write_str(client_fd,
-                    "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n"
-                    "{\"error\":\"no body\"}\n");
+                send_json_error(client_fd, 400, "invalid_request_error", "no body");
                 free(reqbuf); close(client_fd); continue;
             }
             body += 4;
 
-            // Extract session_id and max_tokens BEFORE content extraction
-            // (extract_last_content mutates the body buffer in place)
+            NSData *body_data = [NSData dataWithBytes:body length:strlen(body)];
+            NSError *json_err = nil;
+            id parsed = [NSJSONSerialization JSONObjectWithData:body_data options:0 error:&json_err];
+            if (![parsed isKindOfClass:[NSDictionary class]]) {
+                send_json_error(client_fd, 400, "invalid_request_error", "invalid JSON body");
+                free(reqbuf); close(client_fd); continue;
+            }
+            NSDictionary *req = (NSDictionary *)parsed;
+
+            NSString *requested_model = json_string_from_object(req[@"model"]);
+            if (requested_model.length > 0 && strcmp([requested_model UTF8String], OPENAI_MODEL_ID) != 0) {
+                send_json_error(client_fd, 404, "not_found_error", "model not found");
+                free(reqbuf); close(client_fd); continue;
+            }
+
             int max_gen = extract_max_tokens(body, 8192);
             if (max_gen > 32768) max_gen = 32768;
-            char req_session_id[64] = {0};
-            int has_session = extract_session_id(body, req_session_id, sizeof(req_session_id));
+            int stream = extract_json_bool_field(body, "stream", is_legacy_completion ? 0 : 1);
 
-            // Extract user content from messages (mutates body — must be last)
-            char *content = extract_last_content(body);
-            if (!content || strlen(content) == 0) {
-                http_write_str(client_fd,
-                    "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n"
-                    "{\"error\":\"no content in messages\"}\n");
+            char req_session_id[64] = {0};
+            NSString *session_id = json_string_from_object(req[@"session_id"]);
+            int has_session = (!is_legacy_completion && session_id.length > 0);
+            if (has_session) {
+                strncpy(req_session_id, [session_id UTF8String], sizeof(req_session_id) - 1);
+                req_session_id[sizeof(req_session_id) - 1] = '\0';
+            }
+
+            NSArray *messages = [req[@"messages"] isKindOfClass:[NSArray class]] ? req[@"messages"] : nil;
+            NSArray *tools = [req[@"tools"] isKindOfClass:[NSArray class]] ? req[@"tools"] : nil;
+            NSString *tool_choice = json_string_from_object(req[@"tool_choice"]);
+            int request_has_tools = (!is_legacy_completion && tools && [tools count] > 0 && ![tool_choice isEqualToString:@"none"]);
+            NSArray *tools_for_prompt = request_has_tools ? tools : nil;
+
+            NSString *prompt_text = nil;
+            int use_full_prompt = 0;
+            int content_is_tool_turn = 0;
+
+            if (is_legacy_completion) {
+                prompt_text = render_message_content_object(req[@"prompt"]);
+                if (prompt_text.length == 0) {
+                    char *fallback_prompt = extract_prompt_text(body);
+                    if (fallback_prompt && fallback_prompt[0]) {
+                        prompt_text = [NSString stringWithUTF8String:fallback_prompt];
+                    }
+                }
+                if (prompt_text.length == 0) {
+                    send_json_error(client_fd, 400, "invalid_request_error", "no prompt");
+                    free(reqbuf); close(client_fd); continue;
+                }
+            } else {
+                if (![messages isKindOfClass:[NSArray class]] || [messages count] == 0) {
+                    send_json_error(client_fd, 400, "invalid_request_error", "no content in messages");
+                    free(reqbuf); close(client_fd); continue;
+                }
+
+                id last_msg_obj = [messages lastObject];
+                if (![last_msg_obj isKindOfClass:[NSDictionary class]]) {
+                    send_json_error(client_fd, 400, "invalid_request_error", "invalid messages array");
+                    free(reqbuf); close(client_fd); continue;
+                }
+                NSDictionary *last_msg = (NSDictionary *)last_msg_obj;
+                NSString *last_role = json_string_from_object(last_msg[@"role"]);
+                NSString *last_content = render_message_content_object(last_msg[@"content"]);
+
+                BOOL simple_user_turn = ([messages count] == 1 && [last_role isEqualToString:@"user"] && !request_has_tools);
+                BOOL simple_tool_turn = ([messages count] == 1 && [last_role isEqualToString:@"tool"] && !request_has_tools);
+                BOOL can_continue = (has_session && ctx.active_session_id[0] != '\0' &&
+                                     strcmp(req_session_id, ctx.active_session_id) == 0);
+
+                if (request_has_tools || (!simple_user_turn && !(simple_tool_turn && can_continue))) {
+                    use_full_prompt = 1;
+                }
+                if (simple_tool_turn && can_continue) {
+                    content_is_tool_turn = 1;
+                }
+
+                if (use_full_prompt) {
+                    char *sys_c = load_system_prompt();
+                    NSString *base_system = [NSString stringWithUTF8String:sys_c ? sys_c : ""];
+                    free(sys_c);
+                    prompt_text = render_openai_chat_prompt(messages, tools_for_prompt, base_system);
+                } else {
+                    prompt_text = last_content;
+                }
+            }
+
+            if (!prompt_text || prompt_text.length == 0) {
+                send_json_error(client_fd, 400, "invalid_request_error",
+                                is_legacy_completion ? "no prompt" : "no content in messages");
                 free(reqbuf); close(client_fd); continue;
             }
-            int is_continuation = (has_session &&
-                                   active_session_id[0] != '\0' &&
-                                   strcmp(req_session_id, active_session_id) == 0);
-
-            // Session persistence is handled by the client (chat.m)
 
             char request_id[64];
-            snprintf(request_id, sizeof(request_id), "chatcmpl-%llu", ++req_counter);
+            snprintf(request_id, sizeof(request_id), "%s-%llu",
+                     is_legacy_completion ? "cmpl" : "chatcmpl", ++req_counter);
+            long created = (long)time(NULL);
 
-            fprintf(stderr, "[serve] %s content=%zu chars, max_tokens=%d, session=%s%s\n",
-                    request_id, strlen(content), max_gen,
-                    has_session ? req_session_id : "(none)",
-                    is_continuation ? " [CONTINUE]" : " [NEW]");
-
-            // ---- Tokenize ----
-            // Continuation: prefix with <|im_end|>\n to close prior assistant turn
-            // New session: just the user turn (system prompt restored from snapshot)
-            PromptTokens *pt;
-            if (is_continuation) {
-                pt = tokenize_continuation_turn(content);
-            } else {
-                pt = tokenize_user_turn(content);
-            }
-            if (!pt) {
-                http_write_str(client_fd,
-                    "HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\n\r\n"
-                    "{\"error\":\"tokenization failed\"}\n");
-                free(reqbuf); close(client_fd); continue;
-            }
-
-            fprintf(stderr, "[serve] %s prompt=%d tokens%s\n", request_id, pt->count,
-                    is_continuation ? " (continuation — skipping snapshot restore)" : "");
-
-            int pos;
-            if (is_continuation) {
-                // ---- Continue from existing session state ----
-                // The KV caches + linear attention state already contain the full
-                // conversation history. Just set pos to where we left off.
-                pos = session_pos;
-            } else {
-                // ---- Restore state from system prompt snapshot ----
-                // Instead of resetting to zero, restore to the cached system prompt state.
-                // This skips re-prefilling the system prompt tokens (~20 tokens, ~6s saved).
-                for (int i = 0; i < NUM_LAYERS; i++) {
-                    if (kv_caches[i] && kv_snapshots[i].k_snapshot) {
-                        size_t sz = sys_prompt_len * kv_dim * sizeof(float);
-                        memcpy(kv_caches[i]->k_cache, kv_snapshots[i].k_snapshot, sz);
-                        memcpy(kv_caches[i]->v_cache, kv_snapshots[i].v_snapshot, sz);
-                        kv_caches[i]->len = kv_snapshots[i].len;
-                        // Also restore GPU KV mirror
-                        if (g_metal) {
-                            int fa_idx = (i + 1) / FULL_ATTN_INTERVAL - 1;
-                            if (fa_idx >= 0 && fa_idx < NUM_FULL_ATTN_LAYERS) {
-                                memcpy([g_metal->buf_kv_k[fa_idx] contents],
-                                       kv_snapshots[i].k_snapshot, sz);
-                                memcpy([g_metal->buf_kv_v[fa_idx] contents],
-                                       kv_snapshots[i].v_snapshot, sz);
-                            }
-                        }
-                    } else if (kv_caches[i]) {
-                        kv_caches[i]->len = 0;
-                    }
-                    if (layer_states[i] && la_conv_snapshots[i]) {
-                        LinearAttnState *s = (LinearAttnState *)layer_states[i];
-                        memcpy(s->conv_state, la_conv_snapshots[i], conv_state_size);
-                        memcpy(s->ssm_state, la_ssm_snapshots[i], ssm_state_size);
-                    } else if (layer_states[i]) {
-                        LinearAttnState *s = (LinearAttnState *)layer_states[i];
-                        memset(s->conv_state, 0, conv_state_size);
-                        memset(s->ssm_state, 0, ssm_state_size);
-                    }
-                }
-                // Restore GPU delta-net state
-                if (g_metal && g_metal->delta_net_step) {
-                    for (int i = 0; i < NUM_LINEAR_LAYERS; i++) {
-                        if (gpu_delta_snapshots[i] && g_metal->buf_delta_state[i])
-                            memcpy([g_metal->buf_delta_state[i] contents],
-                                   gpu_delta_snapshots[i], 64*128*128*sizeof(float));
-                        if (gpu_conv_snapshots[i] && g_metal->buf_conv_state[i])
-                            memcpy([g_metal->buf_conv_state[i] contents],
-                                   gpu_conv_snapshots[i], 3*12288*sizeof(float));
-                    }
-                } else {
-                    reset_delta_net_state();
-                }
-                pos = sys_prompt_len;  // start after cached system prompt
-                // Update active session
-                if (has_session) {
-                    strncpy(active_session_id, req_session_id, sizeof(active_session_id) - 1);
-                    active_session_id[sizeof(active_session_id) - 1] = '\0';
-                } else {
-                    active_session_id[0] = '\0';
-                }
-            }
-            if (g_cache_telemetry_enabled) cache_telemetry_reset();
-
-            // ---- Send SSE headers ----
-            http_write_str(client_fd, SSE_HEADERS);
-
-            // ---- Batch prefill ----
-            double t_prefill = now_ms();
-            // Pre-embed all request tokens
-            float *serve_embed_batch = NULL;
-            if (pt->count > 1) {
-                serve_embed_batch = malloc((size_t)pt->count * HIDDEN_DIM * sizeof(float));
-                for (int i = 0; i < pt->count; i++) {
-                    embed_lookup(wf, pt->ids[i], serve_embed_batch + (size_t)i * HIDDEN_DIM);
-                }
-            }
-            // Intermediate prefill tokens: discard last-layer expert output
-            for (int i = 0; i < pt->count - 1; i++) {
-                cache_telemetry_note_token();
-                if (serve_embed_batch) {
-                    memcpy(hidden, serve_embed_batch + (size_t)i * HIDDEN_DIM,
-                           HIDDEN_DIM * sizeof(float));
-                } else {
-                    embed_lookup(wf, pt->ids[i], hidden);
-                }
-                for (int layer = 0; layer < NUM_LAYERS; layer++) {
-                    int is_full = ((layer + 1) % FULL_ATTN_INTERVAL == 0);
-                    fused_layer_forward(wf, layer, hidden,
-                                        is_full ? kv_caches[layer] : NULL,
-                                        is_full ? NULL : layer_states[layer],
-                                        pos,
-                                        layer_mmaps[layer] != MAP_FAILED ? layer_mmaps[layer] : NULL,
-                                        K, layer_fds[layer]);
-                }
-                discard_deferred_experts();
-                pos++;
-            }
-            // Last prefill token: full completion (need hidden for logits)
-            {
-                cache_telemetry_note_token();
-                if (serve_embed_batch) {
-                    memcpy(hidden, serve_embed_batch + (size_t)(pt->count - 1) * HIDDEN_DIM,
-                           HIDDEN_DIM * sizeof(float));
-                } else {
-                    embed_lookup(wf, pt->ids[0], hidden);
-                }
-                for (int layer = 0; layer < NUM_LAYERS; layer++) {
-                    int is_full = ((layer + 1) % FULL_ATTN_INTERVAL == 0);
-                    fused_layer_forward(wf, layer, hidden,
-                                        is_full ? kv_caches[layer] : NULL,
-                                        is_full ? NULL : layer_states[layer],
-                                        pos,
-                                        layer_mmaps[layer] != MAP_FAILED ? layer_mmaps[layer] : NULL,
-                                        K, layer_fds[layer]);
-                }
-                complete_deferred_experts();
-                pos++;
-            }
-            if (serve_embed_batch) { free(serve_embed_batch); serve_embed_batch = NULL; }
-            double prefill_ms = now_ms() - t_prefill;
-            fprintf(stderr, "[serve] %s prefill=%d tokens in %.0fms\n",
-                    request_id, pt->count, prefill_ms);
-
-            // ---- Final norm + LM head for first token ----
-            if (final_norm_w) {
-                float *normed = malloc(HIDDEN_DIM * sizeof(float));
-                cpu_rms_norm(hidden, final_norm_w, normed, HIDDEN_DIM, RMS_NORM_EPS);
-                memcpy(hidden, normed, HIDDEN_DIM * sizeof(float));
-                free(normed);
-            }
-            lm_head_forward(wf, hidden, logits);
-            int next_token = cpu_argmax(logits, VOCAB_SIZE);
-
-            // ---- Auto-regressive generation with SSE streaming ----
-            if (g_pred_enabled) {
-                g_pred_generating = 1;
-                g_pred_valid = 0;
-            }
-            double t_gen = now_ms();
-            int gen_count = 0;
-            int in_think = 0;
-            int think_tokens = 0;
-            // Accumulate response for session persistence
-            char *gen_response = calloc(1, 256 * 1024);
-            int gen_resp_len = 0;
-
-            for (int gen = 0; gen < max_gen; gen++) {
-                if (next_token == EOS_TOKEN_1 || next_token == EOS_TOKEN_2) {
-                    // Feed EOS through the model so session state includes it
-                    cache_telemetry_note_token();
-                    embed_lookup(wf, next_token, hidden);
-                    for (int layer = 0; layer < NUM_LAYERS; layer++) {
-                        int is_full = ((layer + 1) % FULL_ATTN_INTERVAL == 0);
-                        fused_layer_forward(wf, layer, hidden,
-                                            is_full ? kv_caches[layer] : NULL,
-                                            is_full ? NULL : layer_states[layer],
-                                            pos,
-                                            layer_mmaps[layer] != MAP_FAILED ? layer_mmaps[layer] : NULL,
-                                            K, layer_fds[layer]);
-                    }
-                    discard_deferred_experts();
-                    pos++;
-                    break;
-                }
-
-                // Think budget enforcement
-                if (next_token == THINK_START_TOKEN) in_think = 1;
-                if (next_token == THINK_END_TOKEN) in_think = 0;
-                if (in_think) {
-                    think_tokens++;
-                    if (g_think_budget > 0 && think_tokens >= g_think_budget) {
-                        next_token = THINK_END_TOKEN;  // force end thinking
-                        in_think = 0;
-                    }
-                }
-
-                const char *tok_str = decode_token(vocab, next_token);
-                // Accumulate non-thinking response for session persistence
-                if (!in_think && tok_str && gen_resp_len + (int)strlen(tok_str) < 256*1024 - 1) {
-                    int tlen = (int)strlen(tok_str);
-                    memcpy(gen_response + gen_resp_len, tok_str, tlen);
-                    gen_resp_len += tlen;
-                    gen_response[gen_resp_len] = 0;
-                }
-                if (sse_send_delta(client_fd, request_id, tok_str) < 0) {
-                    fprintf(stderr, "[serve] %s client disconnected, stopping generation\n", request_id);
-                    break;
-                }
-                gen_count++;
-
-                // Generate next
-                cache_telemetry_note_token();
-                embed_lookup(wf, next_token, hidden);
-                for (int layer = 0; layer < NUM_LAYERS; layer++) {
-                    int is_full = ((layer + 1) % FULL_ATTN_INTERVAL == 0);
-                    fused_layer_forward(wf, layer, hidden,
-                                        is_full ? kv_caches[layer] : NULL,
-                                        is_full ? NULL : layer_states[layer],
-                                        pos,
-                                        layer_mmaps[layer] != MAP_FAILED ? layer_mmaps[layer] : NULL,
-                                        K, layer_fds[layer]);
-                }
-                complete_deferred_experts();
-                pos++;
-
-                if (final_norm_w) {
-                    float *normed = malloc(HIDDEN_DIM * sizeof(float));
-                    cpu_rms_norm(hidden, final_norm_w, normed, HIDDEN_DIM, RMS_NORM_EPS);
-                    memcpy(hidden, normed, HIDDEN_DIM * sizeof(float));
-                    free(normed);
-                }
-                lm_head_forward(wf, hidden, logits);
-                next_token = cpu_argmax(logits, VOCAB_SIZE);
-            }
-
-            sse_send_done(client_fd, request_id);
-
-            // ---- Save session state ----
-            free(gen_response);
-            // The KV caches + linear attention state already contain this conversation.
-            // Just record the position so the next request can continue from here.
-            session_pos = pos;
-            fprintf(stderr, "[serve] %s session_pos=%d (session=%s)\n",
-                    request_id, session_pos,
-                    active_session_id[0] ? active_session_id : "(none)");
-
-            double gen_ms = now_ms() - t_gen;
-            fprintf(stderr, "[serve] %s generated=%d tokens in %.0fms (%.2f tok/s)\n",
-                    request_id, gen_count, gen_ms,
-                    gen_count > 0 ? gen_count * 1000.0 / gen_ms : 0.0);
-            if (g_expert_cache) {
-                cache_telemetry_print(g_expert_cache->hits, g_expert_cache->misses);
-            } else if (g_malloc_cache) {
-                cache_telemetry_print(g_malloc_cache->hits, g_malloc_cache->misses);
-            }
-
-            free(pt->ids);
-            free(pt);
+            run_completion_request(&ctx, client_fd, request_id, created, OPENAI_MODEL_ID,
+                                   [prompt_text UTF8String], max_gen, has_session, req_session_id,
+                                   stream, is_legacy_completion, use_full_prompt,
+                                   request_has_tools, content_is_tool_turn);
             free(reqbuf);
             close(client_fd);
             continue;
@@ -6593,6 +7374,14 @@ int main(int argc, char **argv) {
                 case 'R': serve_port = atoi(optarg); break;
                 case 'h': print_usage(argv[0]); return 0;
                 default:  print_usage(argv[0]); return 1;
+            }
+        }
+
+        if (strcmp(model_path, MODEL_PATH_DEFAULT) == 0 && access(model_path, F_OK) != 0) {
+            if (access(MODEL_PATH_FALLBACK_REPO, F_OK) == 0) {
+                model_path = MODEL_PATH_FALLBACK_REPO;
+            } else if (access(MODEL_PATH_FALLBACK_PARENT, F_OK) == 0) {
+                model_path = MODEL_PATH_FALLBACK_PARENT;
             }
         }
 
@@ -6823,6 +7612,35 @@ int main(int argc, char **argv) {
         g_layer_fds_cold = layer_fds_cold;
         if (!g_use_lz4)
             printf("[tiered-io] Cold fds (F_NOCACHE) + warm fds (page cached) active\n");
+
+        int effective_expert_layers = expert_layers_available;
+        if (g_use_lz4) {
+            int lz4_layers = 0;
+            for (int i = 0; i < NUM_LAYERS; i++) {
+                if (g_lz4_index[i]) lz4_layers++;
+            }
+            effective_expert_layers = lz4_layers;
+        }
+
+        if (effective_expert_layers != NUM_LAYERS) {
+            fprintf(stderr,
+                    "ERROR: Missing packed expert files for this MoE model (%d/%d layers available).\n"
+                    "Expected one file per layer under:\n"
+                    "  %s/%s/\n"
+                    "or a fully prepared alternative under:\n"
+                    "  %s/%s/\n"
+                    "  %s/%s/\n"
+                    "This runtime cannot serve Qwen3.5-397B-A17B from raw safetensors alone.\n",
+                    effective_expert_layers, NUM_LAYERS,
+                    model_path, g_use_2bit ? "packed_experts_2bit" : "packed_experts",
+                    model_path, "packed_experts_2bit",
+                    model_path, "packed_experts_lz4");
+            if (!g_use_2bit) {
+                fprintf(stderr,
+                        "Hint: full 4-bit packed experts need about 203 GiB; 2-bit packed experts need about 113 GiB.\n");
+            }
+            return 1;
+        }
 
         // Warm page cache hint
         if (expert_layers_available > 0) {

@@ -78,7 +78,9 @@
 #define EXPERT_SIZE      7077888   // Total bytes per expert
 
 // Default model path
-#define MODEL_PATH "/Users/danielwoods/.cache/huggingface/hub/models--mlx-community--Qwen3.5-397B-A17B-4bit/snapshots/39159bd8aa74f5c8446d2b2dc584f62bb51cb0d3"
+#define MODEL_PATH_DEFAULT "/Users/danielwoods/.cache/huggingface/hub/models--mlx-community--Qwen3.5-397B-A17B-4bit/snapshots/39159bd8aa74f5c8446d2b2dc584f62bb51cb0d3"
+#define MODEL_PATH_FALLBACK_REPO "models/Qwen3.5-397B-A17B-4bit"
+#define MODEL_PATH_FALLBACK_PARENT "../models/Qwen3.5-397B-A17B-4bit"
 
 // ============================================================================
 // Timing helper
@@ -1504,7 +1506,7 @@ int main(int argc, char **argv) {
         int num_active_experts = 4;  // --k flag
         int do_verify = 0;
         int use_fast = 0;
-        const char *model_path = MODEL_PATH;
+        const char *model_path = MODEL_PATH_DEFAULT;
 
         static struct option long_options[] = {
             {"layer",     required_argument, 0, 'l'},
@@ -1534,6 +1536,14 @@ int main(int argc, char **argv) {
                 case 'p': model_path = optarg; break;
                 case 'h': print_usage(argv[0]); return 0;
                 default:  print_usage(argv[0]); return 1;
+            }
+        }
+
+        if (strcmp(model_path, MODEL_PATH_DEFAULT) == 0 && access(model_path, F_OK) != 0) {
+            if (access(MODEL_PATH_FALLBACK_REPO, F_OK) == 0) {
+                model_path = MODEL_PATH_FALLBACK_REPO;
+            } else if (access(MODEL_PATH_FALLBACK_PARENT, F_OK) == 0) {
+                model_path = MODEL_PATH_FALLBACK_PARENT;
             }
         }
 

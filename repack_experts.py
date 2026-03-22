@@ -213,18 +213,25 @@ def write_layout(output_dir):
 
 def main():
     parser = argparse.ArgumentParser(description="Repack expert weights into contiguous per-layer binary files")
-    parser.add_argument('--index', default='/Users/danielwoods/Workspace/ane-research/expert_index.json',
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    parser.add_argument('--index', default=os.path.join(script_dir, 'expert_index.json'),
                         help='Path to expert_index.json')
+    parser.add_argument('--model', default=None,
+                        help='Override model directory from the index (useful on a different machine)')
     parser.add_argument('--layers', default=None,
                         help='Layer spec: "all", "0-4", "0,5,10" (default: all)')
     parser.add_argument('--dry-run', action='store_true',
                         help='Verify offsets without writing')
     parser.add_argument('--verify-only', type=int, default=None, metavar='LAYER',
                         help='Verify a specific layer against originals')
+    parser.add_argument('--ignore-free-space-check', action='store_true',
+                        help='Skip the upfront statvfs free-space guard and rely on the OS to reclaim purgeable space')
     args = parser.parse_args()
 
     print("Loading expert index...")
     expert_reads, model_path = load_index(args.index)
+    if args.model:
+        model_path = args.model
     print(f"Model path: {model_path}")
     print(f"Layers in index: {len(expert_reads)}")
 
@@ -255,10 +262,14 @@ def main():
         free_gb = free_bytes / (1024**3)
         needed_gb = total_bytes / (1024**3)
         print(f"Free disk space: {free_gb:.1f} GB, needed: {needed_gb:.1f} GB")
-        if free_bytes < total_bytes:
+        if free_bytes < total_bytes and not args.ignore_free_space_check:
             print(f"WARNING: Not enough free space! Need {needed_gb:.1f} GB but only {free_gb:.1f} GB free.")
             print(f"Hint: use --layers to process a subset, e.g. --layers 0-{int(free_gb / 3.63) - 1}")
             sys.exit(1)
+        if free_bytes < total_bytes and args.ignore_free_space_check:
+            print("WARNING: Hard free space is below the projected write size, but")
+            print("         continuing because --ignore-free-space-check was set.")
+            print("         This only makes sense if macOS can reclaim enough purgeable space.")
 
     # Open source files
     fds = open_source_files(expert_reads, model_path, layers)
